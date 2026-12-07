@@ -61,14 +61,14 @@ export function runContractTests(createDriver: (source: ContextSource, bootBytes
     const changes = {
       'principal loses a role': (f: ContractFixture) => f.putIdentity(person.id, { ...reader, roles: ['claims'] }),
       'delegation narrows': (f: ContractFixture) => f.setDelegation(worker.id, person.id, ['claims']),
-      'item changes role': (f: ContractFixture) => f.putItem({ ...noteRule, role: 'private' }),
+      'item changes role': (f: ContractFixture) => f.putItem({ ...structuredClone(noteRule), role: 'private' }),
     }
     for (const [change, revoke] of Object.entries(changes)) {
       for (const operation of ['recall', 'boot', 'resolve', 'push'] as const) {
         test(operation + ' updates access when ' + change, async open => {
           const { driver, fixture } = await open()
-          await fixture.putItem(noteRule)
-          await fixture.putItem({ ...noteRule, id: 'kept', role: 'claims' })
+          await fixture.putItem(structuredClone(noteRule))
+          await fixture.putItem({ ...structuredClone(noteRule), id: 'kept', role: 'claims' })
           await fixture.setResolver('note', async (_, ref) => ({ text: ref.itemId }))
           const seen: string[] = []
           if (operation === 'push') driver.push({ who: worker, types: ['changed'] }, card => seen.push(card.item.id))
@@ -130,8 +130,19 @@ export function runContractTests(createDriver: (source: ContextSource, bootBytes
 
     test('boot tries smaller entries after an oversized entry', async open => {
       const { driver, fixture } = await open()
-      await fixture.putItem({ ...plan, body: 'x'.repeat(4096) })
+      await fixture.putItem({ ...structuredClone(plan), body: 'x'.repeat(4096) })
       assert.deepEqual((await driver.boot(worker, person.id)).entries.map(e => e.item.id), ['rule'])
+    })
+
+    test('boot respects the last byte of its budget', async open => {
+      const task = 'Review'
+      const full = await (await open()).driver.boot(worker, person.id, task)
+      const budget = Buffer.byteLength(JSON.stringify(full)) - 1
+      const { driver } = await open(budget)
+      const card = await driver.boot(worker, person.id, task)
+      assert.ok(Buffer.byteLength(JSON.stringify(card)) <= budget)
+      const long = await driver.boot(worker, person.id, 'x'.repeat(budget))
+      assert.ok(Buffer.byteLength(JSON.stringify(long)) <= budget)
     })
 
     test('boot distinguishes shortened tasks from literal ellipses', async open => {
@@ -152,7 +163,6 @@ export function runContractTests(createDriver: (source: ContextSource, bootBytes
       driver.push({ ...spec, async onError(error) { errors.push(error); throw Error('report failed') } }, async () => { throw failure })
       driver.push(spec, card => seen.push(card.item.id))
       await fixture.emit({ type: 'changed', itemId: 'note' })
-      await new Promise<void>(resolve => setTimeout(resolve, 0))
       assert.deepEqual(errors, [failure])
       assert.deepEqual(seen, ['note'])
     })
@@ -209,7 +219,7 @@ export function runContractTests(createDriver: (source: ContextSource, bootBytes
       assert.deepEqual(await driver.recall(worker, 'garden', 1), hits.slice(0, 1))
       assert.deepEqual((await driver.recall(person, 'garden')).map(item => item.id), ['plan', 'note', 'personal'])
       await assert.rejects(driver.recall({ id: worker.id }, 'garden'))
-      await fixture.putIdentity(person.id, { ...reader, active: false })
+      await fixture.putIdentity(person.id, { ...structuredClone(reader), active: false })
       await assert.rejects(driver.recall(worker, 'garden'))
     })
 
@@ -256,7 +266,7 @@ export function runContractTests(createDriver: (source: ContextSource, bootBytes
 
     test('capture checks authority before handing the claim to the host', async open => {
       const { driver, fixture } = await open(2048, () => ({ claim: () => 'unused' }))
-      await fixture.putIdentity(person.id, { ...reader, active: false })
+      await fixture.putIdentity(person.id, { ...structuredClone(reader), active: false })
       await assert.rejects(driver.capture(worker, { title: '', body: '' }))
     })
 
@@ -320,12 +330,21 @@ export function runContractTests(createDriver: (source: ContextSource, bootBytes
       await emit('personal')
       await emit('restricted')
       await emit('note')
-      await fixture.putIdentity(person.id, { ...reader, active: false })
-      await emit('note')
+      assert.equal(cards.length, 1)
       stop()
-      await fixture.putIdentity(person.id, reader)
       await emit('note')
       assert.deepEqual(cards.map(card => [card.type, card.item.id, card.item.kind]), [['changed', 'note', 'data']])
+    })
+
+    test('push stops delivery when the principal is deactivated', async open => {
+      const { fixture, driver } = await open()
+      const seen: string[] = []
+      driver.push({ who: worker, types: ['changed'] }, card => seen.push(card.item.id))
+      await fixture.emit({ type: 'changed', itemId: 'note' })
+      assert.deepEqual(seen, ['note'])
+      await fixture.putIdentity(person.id, { ...structuredClone(reader), active: false })
+      await fixture.emit({ type: 'changed', itemId: 'note' })
+      assert.deepEqual(seen, ['note'])
     })
   }
   if (register) cases(register)

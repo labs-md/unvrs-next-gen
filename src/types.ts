@@ -88,7 +88,7 @@ export interface ContextSource {
   items(): Iterable<SourceItem>
   claim(who: Actor, claim: Claim): string
   readonly resolvers: ReadonlyMap<string, Resolver>
-  subscribe(types: readonly string[], receive: (event: SourceEvent) => void): Unsubscribe
+  subscribe(types: readonly string[], receive: (event: SourceEvent) => void | Promise<void>): Unsubscribe
 }
 
 export interface ContextDriver {

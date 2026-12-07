@@ -94,7 +94,7 @@ runContractTests(createDriver, {
 })
 ```
 
-Implement `openTestStore` in your host's test helpers. Each call must create an empty, isolated store with the logical space name `workspace`. Route the fixture operations through your host's commands. Identity and item writes replace the record with that ID. Delegation writes replace the role cap for that actor and principal. Resolver writes replace the handler for that scheme. Operations may return promises. A write must be visible when it completes, and event publication must wait for dispatch to subscribers. The suite calls the optional `close` after each case, including on failure. Run the file with `bun test`.
+Implement `openTestStore` in your host's test helpers. Each call must create an empty, isolated store with the logical space name `workspace`. Route the fixture operations through your host's commands. Register each identity ID once per store. Later identity writes update roles or permanently deactivate the identity. The suite never requests reactivation or a second registration. Item writes replace the record with that ID. The suite passes fresh input data to the fixture on each write and event. Delegation writes replace the role cap for that actor and principal. Resolver writes replace the handler for that scheme. Operations may return promises. A write must be visible when it completes, and event publication must wait for every subscriber’s delivery to finish. The suite calls the optional `close` after each case, including on failure. Run the file with `bun test`.
 
 ## Contributing
 

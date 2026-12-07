@@ -11,7 +11,7 @@ export class MemorySource implements ContextSource {
   readonly delegations: Delegation[] = []
   readonly records = new Map<string, SourceItem>()
   readonly resolvers = new Map<string, Resolver>()
-  private readonly listeners = new Set<(event: SourceEvent) => void>()
+  private readonly listeners = new Set<(event: SourceEvent) => void | Promise<void>>()
   private nextClaim = 1
   private readonly claimOwners = new Map<string, string>()
 
@@ -59,16 +59,20 @@ export class MemorySource implements ContextSource {
     return id
   }
 
-  subscribe(types: readonly string[], receive: (event: SourceEvent) => void) {
+  subscribe(types: readonly string[], receive: (event: SourceEvent) => void | Promise<void>) {
     const wanted = new Set(types)
     const listener = (event: SourceEvent) => {
-      if (wanted.has(event.type)) receive(event)
+      if (wanted.has(event.type)) return receive(event)
     }
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
   }
 
-  emit(event: SourceEvent) {
-    for (const listener of [...this.listeners]) listener(event)
+  async emit(event: SourceEvent) {
+    const deliveries = [...this.listeners].map(async listener => listener(event))
+    const results = await Promise.allSettled(deliveries)
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason
+    }
   }
 }
