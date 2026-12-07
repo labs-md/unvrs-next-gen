@@ -145,3 +145,18 @@ for (const [name, mutate] of Object.entries(mutations)) {
     assert.ok(results.some(result => result.status === 'rejected' && result.reason instanceof assert.AssertionError))
   })
 }
+
+// Simulate a driver that loses authorization errors during event delivery.
+test('push contract rejects a driver that drops authorization errors', async () => {
+  const cases = new Map<string, () => void | Promise<void>>()
+  runContractTests((source, budget) => {
+    const host: ContextSource = Object.create(source)
+    host.authorize = who => {
+      try { return source.authorize(who) } catch { return undefined }
+    }
+    return createDriver(host, budget)
+  }, (name, check) => cases.set(name, check))
+  const check = cases.get('push reports a delivery failure from authorize')
+  assert.ok(check)
+  await assert.rejects(async () => check(), assert.AssertionError)
+})

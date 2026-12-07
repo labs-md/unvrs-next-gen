@@ -52,7 +52,7 @@ Pass a `ContextSource` to `createDriver(source, bootBytes?)`. Each source repres
 
 Carry the acting person's ID in `who.principal` on each delegated call. Boot also accepts it as an explicit argument. Boot lists identity, then active intents (goal and reason), then rules. Within each group it fits whole entries by descending priority, breaking ties by ID. If an entry is too large, boot skips it and tries the remaining entries. The card reports how many visible intents and rules were omitted. The task uses the remaining space and ends with `…` when trimmed. Only a trimmed card carries `taskTruncated: true`. An untrimmed task can end in a literal ellipsis. Its default budget is 2048 UTF-8 bytes of JSON. It rejects a budget too small for the required fields. Recall weights a title match three times as heavily as a body match and breaks ties by record ID.
 
-Resolve passes a copy of the pointer to the host. After the fetch it checks current access, source, scheme and version again before returning content. Resolve requires the host result to contain a string `text`. The driver returns the text as data with the source and version of the authorized record. Always fence retrieved text before inserting it into a model prompt. Use `fenceRetrievedText(text)` to wrap the original text between two matching, randomly generated boundary lines. Tell the model to treat the enclosed text as data.
+Resolve passes copies of the actor and pointer to the host. Changes made by the resolver cannot change the caller’s inputs or the identity used for the final access check. After the fetch it checks current access, source, scheme and version again before returning content. Resolve requires the host result to contain a string `text`. The driver returns the text as data with the source and version of the authorized record. Always fence retrieved text before inserting it into a model prompt. Use `fenceRetrievedText(text)` to wrap the original text between two matching, randomly generated boundary lines. Tell the model to treat the enclosed text as data.
 
 A push subscriber can supply `onError(error)` in its subscription to receive errors from delivery-time permission checks or its callback, including rejected promises. Errors from the reporter itself are contained. Other subscribers still receive the event.
 
@@ -69,7 +69,32 @@ await driver.capture(who, { title: 'Seedlings', body: 'Three leaves appeared.' }
 const observations = await driver.recall(who, 'leaves')
 ```
 
-To check another driver, import `runContractTests` from `@labs-md/unvrs/contract` in a Bun test file. Call it with a factory that accepts the source and byte budget and returns a driver.
+## Run the contract against a host store
+
+The contract suite requires Bun's test runner. In a Bun test file, call `runContractTests(createDriver)` to use the default `memoryFixture()`. To exercise your own store, pass a fixture factory as shown below. The driver factory receives the source and the boot byte budget.
+
+```ts
+import { createDriver } from '@labs-md/unvrs'
+import { runContractTests, type ContractFixture } from '@labs-md/unvrs/contract'
+import { openTestStore } from './test-store'
+
+runContractTests(createDriver, {
+  async createFixture(): Promise<ContractFixture> {
+    const store = await openTestStore('workspace')
+    return {
+      source: store.contextSource,
+      putIdentity: (id, identity) => store.putIdentity(id, identity),
+      setDelegation: (actor, principal, roles) => store.setDelegation(actor, principal, roles),
+      putItem: item => store.putItem(item),
+      setResolver: (scheme, resolver) => store.setResolver(scheme, resolver),
+      emit: event => store.publishAndWait(event),
+      close: () => store.close(),
+    }
+  },
+})
+```
+
+Implement `openTestStore` in your host's test helpers. Each call must create an empty, isolated store with the logical space name `workspace`. Route the fixture operations through your host's commands. Identity and item writes replace the record with that ID. Delegation writes replace the role cap for that actor and principal. Resolver writes replace the handler for that scheme. Operations may return promises. A write must be visible when it completes, and event publication must wait for dispatch to subscribers. The suite calls the optional `close` after each case, including on failure. Run the file with `bun test`.
 
 ## Contributing
 
