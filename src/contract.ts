@@ -30,6 +30,118 @@ export function runContractTests(createDriver: (source: ContextSource, bootBytes
   }
 
   function cases(test: (name: string, check: () => void | Promise<void>) => void) {
+    const changes = {
+      'principal loses a role': (source: MemorySource) => { source.identities.get(person.id)!.roles = ['claims'] },
+      'delegation narrows': (source: MemorySource) => { source.delegations[0]!.roles = ['claims'] },
+      'item changes role': (source: MemorySource) => { source.records.get('note')!.role = 'private' },
+    }
+    for (const [change, revoke] of Object.entries(changes)) {
+      for (const operation of ['recall', 'boot', 'resolve', 'push'] as const) {
+        test(operation + ' updates access when ' + change, async () => {
+          const { driver, source } = setup()
+          const note = source.records.get('note')!
+          note.boot = { type: 'rule', priority: 1 }
+          source.records.set('kept', { ...note, id: 'kept', role: 'claims' })
+          source.resolvers.set('note', async (_, ref) => ({ text: ref.itemId }))
+          const seen: string[] = []
+          if (operation === 'push') driver.push({ who: worker, types: ['changed'] }, card => seen.push(card.item.id))
+          async function check(allowed: boolean) {
+            const expected = allowed ? ['kept', 'note'] : ['kept']
+            const ids = (items: { id: string }[]) => items.map(i => i.id).filter(id => ['kept', 'note'].includes(id)).sort()
+            switch (operation) {
+              case 'recall':
+                assert.deepEqual(ids(await driver.recall(worker, 'garden')), expected)
+                break
+              case 'boot':
+                assert.deepEqual(ids((await driver.boot(worker, person.id)).entries.map(e => e.item)), expected)
+                break
+              case 'resolve': {
+                const resolve = (itemId: string) => driver.resolve(worker, { itemId, scheme: 'note', version: 'v2' })
+                assert.equal((await resolve('kept')).text, 'kept')
+                if (allowed) assert.equal((await resolve('note')).text, 'note')
+                else await assert.rejects(resolve('note'))
+                break
+              }
+              case 'push':
+                seen.length = 0
+                for (const itemId of ['kept', 'note']) source.emit({ type: 'changed', itemId })
+                assert.deepEqual(seen, expected)
+            }
+          }
+          await check(true)
+          revoke(source)
+          await check(false)
+        })
+      }
+    }
+
+    test('resolve rechecks permission after fetching', async () => {
+      const { driver, source } = setup()
+      source.resolvers.set('note', async () => {
+        changes['item changes role'](source)
+        return { text: 'Contents' }
+      })
+      await assert.rejects(driver.resolve(worker, { itemId: 'note', version: 'v2', scheme: 'note' }))
+    })
+
+    test('resolve gives the host a copy of the pointer', async () => {
+      const { driver, source } = setup()
+      const pointer = { itemId: 'note', version: 'v2', scheme: 'note' }
+      source.resolvers.set('note', async (_, ref) => {
+        assert.notEqual(ref, pointer)
+        ref.version = 'other'
+        return { text: 'Contents' }
+      })
+      assert.equal((await driver.resolve(worker, pointer)).version, 'v2')
+      assert.equal(pointer.version, 'v2')
+    })
+
+    test('boot tries smaller entries after an oversized entry', async () => {
+      const { driver, source } = setup()
+      source.records.get('plan')!.body = 'x'.repeat(4096)
+      assert.deepEqual((await driver.boot(worker, person.id)).entries.map(e => e.item.id), ['rule'])
+    })
+
+    test('boot distinguishes shortened tasks from literal ellipses', async () => {
+      const { driver } = setup()
+      const short = await driver.boot(worker, person.id, 'x'.repeat(4096))
+      assert.equal(short.taskTruncated, true)
+      const literal = await driver.boot(worker, person.id, short.task)
+      assert.equal(literal.task, short.task)
+      assert.ok(!literal.taskTruncated)
+    })
+
+    test('push reports asynchronous delivery errors', async () => {
+      const { driver, source } = setup()
+      const failure = new Error('delivery failed')
+      const errors: unknown[] = []
+      const seen: string[] = []
+      const spec = { who: worker, types: ['changed'] }
+      driver.push({ ...spec, async onError(error) { errors.push(error); throw Error('report failed') } }, async () => { throw failure })
+      driver.push(spec, card => seen.push(card.item.id))
+      source.emit({ type: 'changed', itemId: 'note' })
+      await new Promise<void>(resolve => setTimeout(resolve, 0))
+      assert.deepEqual(errors, [failure])
+      assert.deepEqual(seen, ['note'])
+    })
+
+    test('push reports a permission check failure and continues delivery', () => {
+      const { driver, source } = setup()
+      const failure = new Error('permission check failed')
+      const errors: unknown[] = []
+      const seen: string[] = []
+      driver.push({ who: worker, types: ['changed'], onError: error => errors.push(error) }, () => seen.push('worker'))
+      driver.push({ who: person, types: ['changed'] }, card => seen.push(card.item.id))
+      const canRead = source.canRead.bind(source)
+      source.canRead = (who, roles, item) => {
+        if (who.id === worker.id) throw failure
+        return canRead(who, roles, item)
+      }
+      source.emit({ type: 'changed', itemId: 'note' })
+      assert.deepEqual(errors, [failure])
+      assert.deepEqual(seen, ['note'])
+    })
+
     test('the same inputs produce the same IDs and cards', async () => {
       async function replay() {
         const { driver } = setup()
@@ -62,7 +174,8 @@ export function runContractTests(createDriver: (source: ContextSource, bootBytes
       assert.deepEqual(full.entries, card.entries)
       assert.ok(full.task?.endsWith('…'))
       assert.ok(Buffer.byteLength(JSON.stringify(full)) <= 2048)
-      const budget = new TextEncoder().encode(JSON.stringify({ ...card, omitted: { intents: 0, rules: 1 }, entries: card.entries.slice(0, 1) })).length
+      const budget = Buffer.byteLength(JSON.stringify({ ...card, task: '…', taskTruncated: true,
+        omitted: { intents: 0, rules: 1 }, entries: card.entries.slice(0, 1) }))
       const small = setup(budget).driver
       assert.deepEqual((await small.boot(worker, person.id, 'Review')).entries, card.entries.slice(0, 1))
       const long = await small.boot(worker, person.id, '🌱'.repeat(budget))

@@ -52,11 +52,22 @@ export function createDriver(source: ContextSource, bootBytes = 2048): ContextDr
       const intents = entries.filter(entry => entry.boot.type === 'intent').length
       const omitted = { intents, rules: entries.length - intents }
       const card: BootCard = { who: who.id, principal, space: source.space, entries: [], omitted }
-      // Reserve the shorter of the task and the truncation marker.
+      // Reserve the smaller JSON representation before adding entries.
       const marker = '…'
       const markerBytes = jsonBytes(marker) - 2
       if (task !== undefined) {
-        card.task = task.length <= markerBytes && jsonBytes(task) <= jsonBytes(marker) ? task : marker
+        card.task = marker
+        card.taskTruncated = true
+        const reserved = jsonBytes(card)
+        // A short complete task may cost less than the explicit truncation flag.
+        if (task.length <= reserved) {
+          const complete = { ...card, task }
+          delete complete.taskTruncated
+          if (jsonBytes(complete) <= reserved) {
+            card.task = task
+            delete card.taskTruncated
+          }
+        }
       }
       if (!fits(card)) throw new Error('Boot budget cannot fit required fields')
       for (const { item, boot } of entries) {
@@ -68,14 +79,16 @@ export function createDriver(source: ContextSource, bootBytes = 2048): ContextDr
           omitted[group]++
         }
       }
-      if (task !== undefined && card.task !== task) {
+      if (task !== undefined && card.taskTruncated) {
         card.task = ''
+        delete card.taskTruncated
         const room = bootBytes - jsonBytes(card)
         // Each code unit needs at least one JSON byte.
         if (task.length <= room && jsonBytes(task) - 2 <= room) {
           card.task = task
         } else {
-          let remaining = room - markerBytes
+          card.taskTruncated = true
+          let remaining = bootBytes - jsonBytes(card) - markerBytes
           for (const char of task) {
             remaining -= jsonBytes(char) - 2
             if (remaining < 0) break
@@ -105,17 +118,21 @@ export function createDriver(source: ContextSource, bootBytes = 2048): ContextDr
     },
 
     async resolve(who, pointer) {
-      const item = visible(who).find(item => item.id === pointer.itemId)
-      if (!item || item.scheme !== pointer.scheme || item.version !== pointer.version) {
-        throw new Error('Pointer unavailable')
+      const actor = { ...who }
+      const { itemId, version, scheme } = pointer
+      function currentItem() {
+        const item = visible(actor).find(item => item.id === itemId)
+        if (!item || item.scheme !== scheme || item.version !== version) throw new Error('Pointer unavailable')
+        return item
       }
-      const resolver = source.resolvers.get(pointer.scheme)
+      const origin = currentItem().source
+      const resolver = source.resolvers.get(scheme)
       if (!resolver) throw new Error('Unknown pointer scheme')
-      const { id: itemId, version, scheme, source: origin } = item
-      const result = await resolver(who, { itemId, version, scheme })
+      const result = await resolver({ ...actor }, { itemId, version, scheme })
       if (!result || typeof result !== 'object' || !('text' in result)) throw new Error('Invalid resolver content')
       const text = result.text
       if (typeof text !== 'string') throw new Error('Invalid resolver content')
+      if (currentItem().source !== origin) throw new Error('Pointer unavailable')
       return { kind: 'data', text, source: origin, version }
     },
 
@@ -124,15 +141,18 @@ export function createDriver(source: ContextSource, bootBytes = 2048): ContextDr
       authority(who)
       const { onError } = subscription
       const types = [...subscription.types]
-      return source.subscribe(types, event => {
-        const roles = source.authorize(who)
-        if (!roles || !types.includes(event.type)) return
-        const item = Array.from(source.items()).find(item => item.id === event.itemId)
-        if (!item || !source.canRead(who, roles, item)) return
+      async function report(error: unknown) {
+        try { await onError?.(error) } catch { /* A reporter cannot interrupt other subscribers. */ }
+      }
+      return source.subscribe(types, async event => {
         try {
-          deliver({ type: event.type, item: data(item) })
+          if (!types.includes(event.type)) return
+          const roles = source.authorize(who)
+          if (!roles) return
+          const item = Array.from(source.items()).find(item => item.id === event.itemId)
+          if (item && source.canRead(who, roles, item)) await deliver({ type: event.type, item: data(item) })
         } catch (error) {
-          try { onError?.(error) } catch { /* A reporter cannot interrupt other subscribers. */ }
+          await report(error)
         }
       })
     },

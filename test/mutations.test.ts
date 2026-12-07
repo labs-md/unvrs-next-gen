@@ -27,6 +27,25 @@ const mutations: Record<string, Mutation> = {
       return card
     },
   }),
+  'boot stops at the first oversized intent': driver => ({
+    async boot(...args) {
+      const card = await driver.boot(...args)
+      if (card.omitted.intents) card.entries = card.entries.filter(entry => entry.type === 'intent')
+      return card
+    },
+  }),
+  'resolve passes the caller pointer to the host': (driver, source) => ({
+    async resolve(who, pointer) {
+      const original = source.resolvers.get(pointer.scheme)
+      if (original) {
+        const resolvers = new Map(source.resolvers)
+        resolvers.set(pointer.scheme, actor => original(actor, pointer))
+        const host: ContextSource = Object.create(source)
+        return createDriver(Object.assign(host, { resolvers })).resolve(who, pointer)
+      }
+      return driver.resolve(who, pointer)
+    },
+  }),
   'boot omits intents': driver => ({
     async boot(...args) {
       const card = await driver.boot(...args)
@@ -80,6 +99,39 @@ const mutations: Record<string, Mutation> = {
       return () => { stop(); extra() }
     },
   }),
+}
+
+for (const operation of ['recall', 'boot', 'push', 'resolve'] as const) {
+  for (const cache of ['roles', 'visibility'] as const) {
+    test(operation + ' contract rejects cached ' + cache, async () => {
+      const cases = new Map<string, () => void | Promise<void>>()
+      runContractTests((source, budget) => {
+        const cached: ContextSource = Object.create(source)
+        const rolesByActor = new Map<string, readonly string[]>()
+        const visibility = new Map<string, boolean>()
+        cached.authorize = who => {
+          const roles = source.authorize(who)
+          if (!roles || cache !== 'roles') return roles
+          const key = JSON.stringify([who.id, who.principal])
+          if (!rolesByActor.has(key)) rolesByActor.set(key, [...roles])
+          return rolesByActor.get(key)
+        }
+        cached.canRead = (who, roles, item) => {
+          if (cache !== 'visibility') return source.canRead(who, roles, item)
+          const key = JSON.stringify([who.id, who.principal, item.id])
+          if (!visibility.has(key)) visibility.set(key, source.canRead(who, roles, item))
+          return visibility.get(key)!
+        }
+        return { ...createDriver(source, budget), [operation]: createDriver(cached, budget)[operation] }
+      }, (name, check) => cases.set(name, check))
+      const changes = cache === 'roles' ? ['principal loses a role', 'delegation narrows'] : ['item changes role']
+      for (const change of changes) {
+        const check = cases.get(operation + ' updates access when ' + change)
+        assert.ok(check)
+        await assert.rejects(async () => check(), assert.AssertionError)
+      }
+    })
+  }
 }
 
 for (const [name, mutate] of Object.entries(mutations)) {

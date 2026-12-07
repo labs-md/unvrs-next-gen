@@ -56,6 +56,7 @@ export interface BootCard {
   entries: BootEntry[]
   omitted: { intents: number, rules: number }
   task?: string
+  taskTruncated?: true
 }
 
 export interface SourceEvent {
