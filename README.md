@@ -6,7 +6,7 @@
 
 It is the default context driver for [Singularity](https://github.com/labs-md/singularity-next-gen), where it runs through every layer of the stack. It is also designed to be used on its own, with any tool that needs context it does not own.
 
-> **Status: design phase.** This repository describes a design. There is no running software yet. We are building in the open.
+The TypeScript package implements the five context operations. It includes an in-memory source and a reusable contract suite.
 
 Terms such as space, worker and principal are defined in [Singularity's glossary](https://github.com/labs-md/singularity-next-gen/blob/main/GLOSSARY.md).
 
@@ -36,6 +36,36 @@ Every tool and every agent session starts cold. The reason behind a decision, th
 ## Relationship to Singularity
 
 Singularity's kernel defines the context contract. UNVRS implements it and is included in Singularity as a git submodule. Another implementation can replace it if it passes the same contract tests.
+
+## Development
+
+Install Bun and run these commands from the repository root.
+
+```sh
+bun install
+bun run verify
+```
+
+Verification checks the types, runs the contract suite and scans tracked files for private content.
+
+Pass a `ContextSource` to `createDriver(source, bootBytes?)`. Each source represents one space. The host authenticates the actor and supplies identities, current permissions, versioned records, event subscriptions and resolvers. Give each current record a unique ID. Set its boot field only for an active intent or an applicable rule. The host checks write permission when recording a claim and keeps connector credentials inside its resolvers.
+
+Carry the acting person's ID in `who.principal` on each delegated call. Boot also accepts it as an explicit argument. Boot reserves room for identity and task, then fits whole entries by descending priority. Its default budget is 2048 UTF-8 bytes of JSON. It rejects a budget too small for the required fields. Recall weights a title match three times as heavily as a body match and breaks ties by record ID.
+
+For an in-memory example, start with a person and capture an observation.
+
+```ts
+import { createDriver, MemorySource } from '@labs-md/unvrs'
+
+const source = new MemorySource('garden')
+source.identities.set('editor', { kind: 'person', active: true, roles: ['claims'] })
+const driver = createDriver(source)
+const who = { id: 'editor' }
+await driver.capture(who, { title: 'Seedlings', body: 'Three leaves appeared.' })
+const observations = await driver.recall(who, 'leaves')
+```
+
+To check another driver, import `runContractTests` from `@labs-md/unvrs/contract` in a Bun test file. Call it with a factory that accepts the source and byte budget and returns a driver.
 
 ## Contributing
 
