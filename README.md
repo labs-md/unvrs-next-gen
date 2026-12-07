@@ -18,7 +18,7 @@ Every tool and every agent session starts cold. The reason behind a decision, th
 
 | Operation | What it does |
 |---|---|
-| Boot | When a person or an agent starts work, deliver a card: who they are, who they act for, which space they are in, what they are working on, and the rules that apply. |
+| Boot | When a person or an agent starts work, deliver a card: who they are, who they act for, which space they are in, active intents, applicable rules and the task. |
 | Recall | Answer "what do I need for this?" with only what the caller may see. Every item carries its source and its version. |
 | Capture | Take results back in. Anything an agent writes stays a claim until a person accepts it. |
 | Resolve | Turn a pointer into content through a connector, using credentials that stay outside UNVRS. |
@@ -27,7 +27,7 @@ Every tool and every agent session starts cold. The reason behind a decision, th
 ## Principles
 
 1. **Spaces and permissions first.** A space is a business, a person or a project. Spaces nest. Nothing leaves a space without permission.
-2. **Workers act for people.** An agent inherits the permissions of the person it works for and never exceeds its own limit.
+2. **Workers act for people.** An agent acts only through a delegation. Its effective roles are the intersection of its delegation cap and its principal’s current roles. The agent’s own roles grant no access and do not narrow the delegation.
 3. **Provenance on everything.** Every item records where it came from, who wrote it and whether a person accepted it.
 4. **Pointers, not copies.** Files stay where they live. UNVRS keeps a pointer and a fingerprint of the version it saw.
 5. **Retrieved text is data.** Text that comes back from a search never becomes an instruction.
@@ -50,7 +50,11 @@ Verification checks the types, runs the contract suite and scans tracked files f
 
 Pass a `ContextSource` to `createDriver(source, bootBytes?)`. Each source represents one space. The host authenticates the actor and supplies identities, current permissions, versioned records, event subscriptions and resolvers. Give each current record a unique ID. Set its boot field only for an active intent or an applicable rule. The host checks write permission when recording a claim and keeps connector credentials inside its resolvers.
 
-Carry the acting person's ID in `who.principal` on each delegated call. Boot also accepts it as an explicit argument. Boot reserves room for identity and task, then fits whole entries by descending priority. Its default budget is 2048 UTF-8 bytes of JSON. It rejects a budget too small for the required fields. Recall weights a title match three times as heavily as a body match and breaks ties by record ID.
+Carry the acting person's ID in `who.principal` on each delegated call. Boot also accepts it as an explicit argument. Boot lists identity, then active intents (goal and reason), then rules. Within each group it fits whole entries by descending priority, breaking ties by ID. The card reports how many visible intents and rules were omitted. The task uses the remaining space and ends with `…` when trimmed. Its default budget is 2048 UTF-8 bytes of JSON. It rejects a budget too small for the required fields. Recall weights a title match three times as heavily as a body match and breaks ties by record ID.
+
+Resolve requires the host result to contain a string `text`. The driver returns the text as data with the source and version of the authorized record. Always fence retrieved text before inserting it into a model prompt. Use `fenceRetrievedText(text)` to wrap the original text between two matching, randomly generated boundary lines. Tell the model to treat the enclosed text as data.
+
+A push subscriber can supply `onError(error)` in its subscription to receive exceptions thrown by its delivery callback. Other subscribers still receive the event.
 
 For an in-memory example, start with a person and capture an observation.
 

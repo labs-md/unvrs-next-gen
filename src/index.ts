@@ -3,6 +3,17 @@ import type { Actor, BootCard, ContextDriver, ContextSource, Item, SourceItem } 
 export * from './types'
 export { MemorySource } from './memory'
 
+/** Surround retrieved text with a fresh boundary before inserting it in a prompt. */
+export function fenceRetrievedText(text: string): string {
+  const boundary = 'DATA-' + crypto.randomUUID()
+  return boundary + '\n' + text + '\n' + boundary
+}
+
+const encoder = new TextEncoder()
+function jsonBytes(value: BootCard | string): number {
+  return encoder.encode(JSON.stringify(value)).length
+}
+
 function data(item: SourceItem): Item {
   const { id, source, version, author, title, body, status } = item
   return { kind: 'data', id, source, version, author, title, body, status }
@@ -18,7 +29,7 @@ function byId(a: SourceItem, b: SourceItem): number {
 
 export function createDriver(source: ContextSource, bootBytes = 2048): ContextDriver {
   if (!Number.isSafeInteger(bootBytes) || bootBytes <= 0) throw new Error('Invalid boot budget')
-  const fits = (card: BootCard) => new TextEncoder().encode(JSON.stringify(card)).length <= bootBytes
+  const fits = (card: BootCard) => jsonBytes(card) <= bootBytes
   function authority(who: Actor) {
     const roles = source.authorize(who)
     if (!roles) throw new Error('Access denied')
@@ -33,25 +44,45 @@ export function createDriver(source: ContextSource, bootBytes = 2048): ContextDr
     async boot(who, principal, task) {
       if (who.principal !== undefined && who.principal !== principal) throw new Error('Principal mismatch')
       const items = visible({ id: who.id, principal })
-      const card: BootCard = { who: who.id, principal, space: source.space, entries: [] }
-      if (!fits(card)) throw new Error('Boot budget cannot fit identity')
-      if (task !== undefined) {
-        card.task = ''
-        if (fits(card)) {
-          for (const char of task) {
-            card.task += char
-            if (!fits(card)) {
-              card.task = card.task.slice(0, -char.length)
-              break
-            }
-          }
-        } else delete card.task
-      }
       const entries = items.flatMap(item => item.boot && item.status === 'accepted' ? [{ item, boot: item.boot }] : [])
-      entries.sort((a, b) => b.boot.priority - a.boot.priority || byId(a.item, b.item))
+      entries.sort((a, b) => {
+        if (a.boot.type !== b.boot.type) return a.boot.type === 'intent' ? -1 : 1
+        return b.boot.priority - a.boot.priority || byId(a.item, b.item)
+      })
+      const intents = entries.filter(entry => entry.boot.type === 'intent').length
+      const omitted = { intents, rules: entries.length - intents }
+      const card: BootCard = { who: who.id, principal, space: source.space, entries: [], omitted }
+      // Reserve the shorter of the task and the truncation marker.
+      const marker = '…'
+      const markerBytes = jsonBytes(marker) - 2
+      if (task !== undefined) {
+        card.task = task.length <= markerBytes && jsonBytes(task) <= jsonBytes(marker) ? task : marker
+      }
+      if (!fits(card)) throw new Error('Boot budget cannot fit required fields')
       for (const { item, boot } of entries) {
+        const group = boot.type === 'intent' ? 'intents' : 'rules'
+        omitted[group]--
         card.entries.push({ type: boot.type, item: data(item) })
-        if (!fits(card)) card.entries.pop()
+        if (!fits(card)) {
+          card.entries.pop()
+          omitted[group]++
+        }
+      }
+      if (task !== undefined && card.task !== task) {
+        card.task = ''
+        const room = bootBytes - jsonBytes(card)
+        // Each code unit needs at least one JSON byte.
+        if (task.length <= room && jsonBytes(task) - 2 <= room) {
+          card.task = task
+        } else {
+          let remaining = room - markerBytes
+          for (const char of task) {
+            remaining -= jsonBytes(char) - 2
+            if (remaining < 0) break
+            card.task += char
+          }
+          card.task += marker
+        }
       }
       return card
     },
@@ -80,18 +111,29 @@ export function createDriver(source: ContextSource, bootBytes = 2048): ContextDr
       }
       const resolver = source.resolvers.get(pointer.scheme)
       if (!resolver) throw new Error('Unknown pointer scheme')
-      return resolver(who, { itemId: item.id, version: item.version, scheme: item.scheme })
+      const { id: itemId, version, scheme, source: origin } = item
+      const result = await resolver(who, { itemId, version, scheme })
+      if (!result || typeof result !== 'object' || !('text' in result)) throw new Error('Invalid resolver content')
+      const text = result.text
+      if (typeof text !== 'string') throw new Error('Invalid resolver content')
+      return { kind: 'data', text, source: origin, version }
     },
 
     push(subscription, deliver) {
       const who = { ...subscription.who }
       authority(who)
+      const { onError } = subscription
       const types = [...subscription.types]
       return source.subscribe(types, event => {
         const roles = source.authorize(who)
         if (!roles || !types.includes(event.type)) return
         const item = Array.from(source.items()).find(item => item.id === event.itemId)
-        if (item && source.canRead(who, roles, item)) deliver({ type: event.type, item: data(item) })
+        if (!item || !source.canRead(who, roles, item)) return
+        try {
+          deliver({ type: event.type, item: data(item) })
+        } catch (error) {
+          try { onError?.(error) } catch { /* A reporter cannot interrupt other subscribers. */ }
+        }
       })
     },
   }

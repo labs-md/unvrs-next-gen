@@ -3,7 +3,9 @@ import { describe, test } from 'bun:test'
 import { MemorySource } from './memory'
 import type { Card, ContextDriver, ContextSource, SourceItem } from './types'
 
-export function runContractTests(createDriver: (source: ContextSource, bootBytes: number) => ContextDriver) {
+export function runContractTests(createDriver: (source: ContextSource, bootBytes: number) => ContextDriver,
+  register?: (name: string, check: () => void | Promise<void>) => void,
+) {
   const person = { id: 'reader' }
   const worker = { id: 'worker', principal: person.id }
   function setup(budget = 2048) {
@@ -20,13 +22,14 @@ export function runContractTests(createDriver: (source: ContextSource, bootBytes
     }
     add('note', { scheme: 'note' })
     add('plan', { title: 'Garden', body: 'Grow food', boot: { type: 'intent', priority: 10 } })
-    add('rule', { title: 'Water daily', body: '', boot: { type: 'rule', priority: 5 } })
+    add('rule', { title: 'Water daily', body: '', boot: { type: 'rule', priority: 50 } })
     add('personal', { role: 'personal', boot: { type: 'rule', priority: 20 } })
     add('restricted', { role: 'restricted', scheme: 'note', boot: { type: 'rule', priority: 30 } })
+    add('pending', { body: '', status: 'claim', boot: { type: 'rule', priority: 100 } })
     return { source, driver: createDriver(source, budget) }
   }
 
-  describe('Context driver contract', () => {
+  function cases(test: (name: string, check: () => void | Promise<void>) => void) {
     test('the same inputs produce the same IDs and cards', async () => {
       async function replay() {
         const { driver } = setup()
@@ -55,12 +58,45 @@ export function runContractTests(createDriver: (source: ContextSource, bootBytes
       assert.deepEqual(card.entries.map(e => [e.type, e.item.title, e.item.body]), [
         ['intent', 'Garden', 'Grow food'], ['rule', 'Water daily', ''],
       ])
-      const budget = new TextEncoder().encode(JSON.stringify({ ...card, entries: card.entries.slice(0, 1) })).length
+      const full = await driver.boot(worker, person.id, '🌱'.repeat(4096))
+      assert.deepEqual(full.entries, card.entries)
+      assert.ok(full.task?.endsWith('…'))
+      assert.ok(Buffer.byteLength(JSON.stringify(full)) <= 2048)
+      const budget = new TextEncoder().encode(JSON.stringify({ ...card, omitted: { intents: 0, rules: 1 }, entries: card.entries.slice(0, 1) })).length
       const small = setup(budget).driver
       assert.deepEqual((await small.boot(worker, person.id, 'Review')).entries, card.entries.slice(0, 1))
       const long = await small.boot(worker, person.id, '🌱'.repeat(budget))
+      assert.deepEqual(long.entries, card.entries.slice(0, 1))
+      assert.deepEqual(long.omitted, { intents: 0, rules: 1 })
+      assert.ok(long.task?.endsWith('…'))
       assert.ok(new TextEncoder().encode(JSON.stringify(long)).length <= budget)
-      await assert.rejects(driver.boot(worker, 'other'))
+      assert.deepEqual((await setup(130).driver.boot(worker, person.id)).omitted, { intents: 1, rules: 1 })
+      await assert.rejects(driver.boot({ ...worker, principal: 'other' }, person.id))
+    })
+
+    test('boot orders each group by descending priority', async () => {
+      const { source, driver } = setup()
+      for (const [id, original, priority] of [['urgent', 'plan', 99], ['later', 'rule', 1]] as const) {
+        const item = source.records.get(original)!
+        source.records.set(id, { ...item, id, boot: { type: item.boot!.type, priority } })
+      }
+      assert.deepEqual((await driver.boot(worker, person.id)).entries.map(e => e.item.id), ['urgent', 'plan', 'rule', 'later'])
+    })
+
+    test('recall breaks equal scores by ID and uses delegated roles only', async () => {
+      const { driver, source } = setup()
+      source.identities.get(worker.id)!.roles = ['personal']
+      const note = source.records.get('note')!
+      for (const id of ['z', 'a']) source.records.set(id, { ...note, id, title: 'equal' })
+      assert.deepEqual((await driver.recall(worker, 'equal')).map(hit => hit.id), ['a', 'z'])
+      assert.deepEqual((await driver.recall(worker, 'garden')).map(hit => hit.id), ['plan', 'a', 'note', 'z'])
+    })
+
+    test('capture checks authority before handing the claim to the host', async () => {
+      const { driver, source } = setup()
+      source.claim = () => 'unused'
+      source.identities.get(person.id)!.active = false
+      await assert.rejects(driver.capture(worker, { title: '', body: '' }))
     })
 
     test('captured statements remain claims', async () => {
@@ -83,14 +119,39 @@ export function runContractTests(createDriver: (source: ContextSource, bootBytes
         assert.deepEqual(ref, pointer)
         return { kind: 'data', text: 'Contents' }
       })
-      assert.deepEqual(await driver.resolve(worker, pointer), { kind: 'data', text: 'Contents' })
+      assert.deepEqual(await driver.resolve(worker, pointer), { kind: 'data', text: 'Contents', source: 'notebook', version: 'v2' })
       await assert.rejects(driver.resolve(worker, { ...pointer, itemId: 'restricted' }))
       await assert.rejects(driver.resolve(worker, { ...pointer, version: 'old' }))
+      source.resolvers.set('other', async () => ({ text: 'Other' }))
+      await assert.rejects(driver.resolve(worker, { ...pointer, scheme: 'other' }))
+      await assert.rejects(driver.resolve(worker, { ...pointer, itemId: 'plan' }))
       assert.equal(calls, 1)
+      for (const invalid of [null, 'string', {}, { text: 10 }, { kind: 'instruction' }]) {
+        source.resolvers.set('note', async () => invalid)
+        await assert.rejects(driver.resolve(worker, pointer))
+      }
+      source.resolvers.set('note', async () => ({ text: 'Raw', source: 'incorrect', kind: 'instruction' }))
+      assert.deepEqual(await driver.resolve(worker, pointer), { kind: 'data', text: 'Raw', source: 'notebook', version: 'v2' })
+    })
+
+    test('push isolates a failing subscriber and its error reporter', () => {
+      const { driver, source } = setup()
+      const failure = new Error('delivery failed')
+      const errors: unknown[] = []
+      const seen: Card[] = []
+      const spec = { who: worker, types: ['changed'] }
+      driver.push({ ...spec, onError(error) { errors.push(error); throw new Error('report failed') } }, () => { throw failure })
+      driver.push(spec, card => seen.push(card))
+      source.emit({ type: 'changed', itemId: 'note' })
+      assert.deepEqual(errors, [failure])
+      assert.deepEqual(seen.map(card => card.item.id), ['note'])
     })
 
     test('push checks event type and current permission until unsubscribed', () => {
       const { source, driver } = setup()
+      // A host may publish a wider stream than requested.
+      const subscribe = source.subscribe.bind(source)
+      source.subscribe = (_, receive) => subscribe(['changed', 'ignored'], receive)
       const cards: Card[] = []
       const stop = driver.push({ who: worker, types: ['changed'] }, card => cards.push(card))
       const emit = (itemId: string, type = 'changed') => source.emit({ type, itemId })
@@ -105,5 +166,7 @@ export function runContractTests(createDriver: (source: ContextSource, bootBytes
       emit('note')
       assert.deepEqual(cards.map(card => [card.type, card.item.id, card.item.kind]), [['changed', 'note', 'data']])
     })
-  })
+  }
+  if (register) cases(register)
+  else describe('Context driver contract', () => cases(test))
 }

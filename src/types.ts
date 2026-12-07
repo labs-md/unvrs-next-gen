@@ -6,6 +6,7 @@ export interface Actor {
 export interface Identity {
   kind: 'person' | 'agent' | 'code' | 'connector'
   active: boolean
+  /** Person roles grant access. An agent’s own roles have no effect. */
   roles: readonly string[]
 }
 
@@ -30,6 +31,8 @@ export interface Pointer {
 }
 
 export interface Content {
+  source: string
+  version: string
   kind: 'data'
   text: string
 }
@@ -50,8 +53,9 @@ export interface BootCard {
   who: string
   principal: string | null
   space: string
-  task?: string
   entries: BootEntry[]
+  omitted: { intents: number, rules: number }
+  task?: string
 }
 
 export interface SourceEvent {
@@ -67,15 +71,17 @@ export interface Card {
 export interface PushSpec {
   who: Actor
   types: readonly string[]
+  onError?: (error: unknown) => void
 }
 
 export type Unsubscribe = () => void
-export type Resolver = (who: Actor, pointer: Pointer) => Promise<Content>
+export type Resolver = (who: Actor, pointer: Pointer) => Promise<unknown>
 
 // Each source serves one space. The host authenticates the caller.
 // authorize returns the current effective roles, or undefined on refusal.
 export interface ContextSource {
   readonly space: string
+  /** Agents act only through delegation, capped by the principal’s current roles. Ignore the agent’s own roles. */
   authorize(who: Actor): readonly string[] | undefined
   canRead(who: Actor, roles: readonly string[], item: SourceItem): boolean
   items(): Iterable<SourceItem>
