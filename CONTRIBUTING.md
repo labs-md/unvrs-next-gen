@@ -2,7 +2,9 @@
 
 Thank you for your interest in UNVRS.
 
-We are not accepting pull requests yet. The design is still taking shape, and pull requests are limited to the maintainers until it is stable. We will announce here when that changes, together with how contributions will be licensed.
+We do not accept pull requests yet. The design is still taking shape, so pull requests are limited to collaborators. You are free to fork the project under the MIT license. We will announce here when this changes, together with how contributions will be signed off.
+
+Please do not paste patches into issues. Describe the problem or the idea instead.
 
 Issues are welcome: questions, ideas and, once there is code, bug reports. Please search existing issues first and use the templates.
 
